@@ -10,6 +10,7 @@ import imageio_ffmpeg
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from inference.output import mux_source_audio
+from bridge.worker import probe
 
 
 class AudioMuxTests(unittest.TestCase):
@@ -88,6 +89,18 @@ class AudioMuxTests(unittest.TestCase):
         output = self.root / "result.mp4"
         mux_source_audio(source, source, output)
         self.assertEqual(self.decoded_frames(output), 107)
+
+    def test_fragmented_mp4_with_audio_tail_counts_only_video_frames(self):
+        source = self.root / "fragmented.mp4"
+        subprocess.run([
+            self.ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+            "testsrc2=size=128x72:rate=24:duration=1", "-f", "lavfi", "-i",
+            "sine=sample_rate=32000:duration=1.04", "-c:v", "libx264", "-bf", "0",
+            "-c:a", "aac", "-movflags", "+empty_moov+frag_keyframe+default_base_moof",
+            str(source),
+        ], check=True)
+        self.assertEqual(self.decoded_frames(source), 24)
+        self.assertEqual(probe(source)["frames"], 24)
 
 
 if __name__ == "__main__":

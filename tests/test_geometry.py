@@ -68,6 +68,27 @@ class GeometryTests(unittest.TestCase):
             with self.assertRaises(ValueError): prepare_preview(source,source)
             with self.assertRaises(ValueError): prepare_comparison(source,output,output)
 
+    def test_playback_encodes_full_range_once_for_both_comparison_halves(self):
+        import imageio_ffmpeg
+        import subprocess
+        ffmpeg = imageio_ffmpeg.get_ffmpeg_exe()
+        with tempfile.TemporaryDirectory() as folder:
+            source, preview, packed = [Path(folder) / (s + ".mp4")
+                                       for s in ("limited", "full", "packed")]
+            subprocess.run([ffmpeg, "-v", "error", "-f", "lavfi", "-i",
+                            "nullsrc=s=96x64:r=24:d=1,geq=lum='if(lt(X,32),16,if(lt(X,64),80,235))':cb=128:cr=128",
+                            "-c:v", "libx264", "-pix_fmt", "yuv420p", str(source)], check=True)
+            prepare_preview(source, preview)
+            prepare_comparison(source, preview, packed)
+            for path, halves in [(preview, 1), (packed, 2)]:
+                # Read native luma samples without a range-converting filter.
+                data = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(path),
+                                                "-frames:v", "1", "-f", "rawvideo", "-"])
+                for half in range(halves):
+                    offset = 32 * 96 * halves + 96 * half
+                    np.testing.assert_allclose([data[offset+x] for x in (16, 48, 80)],
+                                               [0, 75, 255], atol=2)
+
     def test_all_sixteen_presets_have_exact_output_and_valid_model_canvas(self):
         self.assertEqual(len(presets()), 8)
         for preset in presets():

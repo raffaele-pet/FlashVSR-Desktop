@@ -55,6 +55,16 @@ def native_geometry(width, height, quality):
                 nativeHeight=max(128, round(height * scale / 128) * 128))
 
 
+def playback_scale(width, height):
+    # WPF can present limited-range luma as full-range RGB. Expand levels in
+    # the playback copy, converting each input from its own signalled range.
+    return (f"scale={width}:{height}:flags=bicubic:in_range=auto:out_range=full:"
+            "out_color_matrix=bt709,format=yuvj420p,setsar=1")
+
+
+PLAYBACK_COLOR = ["-pix_fmt", "yuvj420p", "-color_range", "pc", "-colorspace", "bt709"]
+
+
 def prepare_preview(source, destination):
     """A local H.264 playback copy; the source and inference input are untouched."""
     import imageio_ffmpeg
@@ -66,9 +76,9 @@ def prepare_preview(source, destination):
     try:
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-hide_banner", "-loglevel", "error",
                         "-y", "-i", str(source), "-map", "0:v:0", "-map", "0:a:0?",
-                        "-vf", "scale=ceil(iw/2)*2:ceil(ih/2)*2,setsar=1,setpts=PTS-STARTPTS",
+                        "-vf", playback_scale("ceil(iw/2)*2", "ceil(ih/2)*2") + ",setpts=PTS-STARTPTS",
                         "-c:v", "libx264", "-preset", "veryfast", "-crf", "12",
-                        "-pix_fmt", "yuv420p", "-r", str(probe(source)["fps"]), "-fps_mode", "cfr",
+                        *PLAYBACK_COLOR, "-r", str(probe(source)["fps"]), "-fps_mode", "cfr",
                         "-c:a", "aac", "-af", "asetpts=PTS-STARTPTS",
                         "-movflags", "+faststart", str(partial)], check=True)
         os.replace(partial, target)
@@ -91,13 +101,14 @@ def prepare_comparison(source, result, destination):
         raise ValueError("Comparison preview must not replace an input video.")
     target.parent.mkdir(parents=True, exist_ok=True)
     partial = target.with_suffix('.partial.mp4')
-    filters = (f'[0:v]scale={w}:{h}:flags=bicubic,setsar=1,setpts=N/({info["fps"]}*TB)[before];'
-               f'[1:v]scale={w}:{h}:flags=bicubic,setsar=1,setpts=N/({info["fps"]}*TB)[after];'
+    normalize = playback_scale(w, h) + f',settb=AVTB,setpts=round(N*1000000/{info["fps"]})'
+    filters = (f'[0:v]{normalize}[before];'
+               f'[1:v]{normalize}[after];'
                '[before][after]hstack=inputs=2:shortest=1[video]')
     try:
         subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), '-v','error','-y','-i',str(source),'-i',str(result),
                         '-filter_complex',filters,'-map','[video]','-map','0:a:0?',
-                        '-c:v','libx264','-preset','veryfast','-crf','12','-pix_fmt','yuv420p',
+                        '-c:v','libx264','-preset','veryfast','-crf','12',*PLAYBACK_COLOR,
                         '-r',str(info['fps']),'-fps_mode','cfr','-c:a','aac',
                         '-af','asetpts=PTS-STARTPTS','-movflags','+faststart',str(partial)],check=True)
         actual = probe(partial)
@@ -140,6 +151,22 @@ def enable_full_frame_geometry(width, height):
     pipeline.IncrementalVideoWriter = FullFrameWriter
 
 
+def decoded_frame_count(path):
+    """Count video frames independently of container duration and audio length."""
+    import imageio_ffmpeg
+    result = subprocess.run([
+        imageio_ffmpeg.get_ffmpeg_exe(), "-v", "error", "-xerror", "-nostats",
+        "-i", str(path), "-map", "0:v:0", "-fps_mode", "passthrough",
+        "-progress", "pipe:1", "-f", "null", "-",
+    ], capture_output=True, text=True, errors="replace")
+    if result.returncode:
+        raise ValueError(f"Unable to decode the complete video: {result.stderr.strip()}")
+    counts = re.findall(r"^frame=(\d+)\s*$", result.stdout, re.MULTILINE)
+    if not counts or not int(counts[-1]):
+        raise ValueError("This video has no readable frames.")
+    return int(counts[-1])
+
+
 def probe(path, thumbnail=None):
     import cv2
     capture = cv2.VideoCapture(str(path))
@@ -150,7 +177,7 @@ def probe(path, thumbnail=None):
         if not ok:
             raise ValueError("This video has no readable frames.")
         fps = float(capture.get(cv2.CAP_PROP_FPS) or 24)
-        count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
+        count = decoded_frame_count(path)
         h, w = frame.shape[:2]
         if thumbnail:
             ratio = min(1000 / w, 700 / h, 1)
